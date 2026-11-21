@@ -23,6 +23,7 @@ typedef unsigned long	NCAddr;					/* an IPv4 address, = Open Transport's NCAddr 
 /* ---- setup ---- */
 long    	NC_Init(void);							/* opens Open Transport, reads the own address */
 void		NC_Shutdown(void);						/* closes whatever is still open, then Open Transport */
+short		NC_Stack(void);							/* MacNetScan 3: 0 none, 1 Open Transport, 2 MacTCP */
 NCAddr	NC_LocalIP(void);
 NCAddr	NC_Netmask(void);
 NCAddr	NC_Base(void);							/* the /24 being swept: local address & 0xFFFFFF00 */

@@ -1087,6 +1087,8 @@ void CMain::ShowStatus()
 		CCat(s, " stations");
 	} else if (toolMode != 0 && (NC_ToolState() == NC_TOOL_RESOLVING || NC_ToolState() == NC_TOOL_RUNNING))
 		CCat(s, toolMode == 1 ? "Ping running." : toolMode == 2 ? "Looking up the name." : "Traceroute running.");
+	else if (NC_Stack() == 2 && view != kViewIP)						/* MacNetScan 3 on MacTCP: the sweep only */
+		CCat(s, "This view needs Open Transport - this Mac runs MacTCP.");
 	else if (view == kViewAT) CCat(s, "Ready - Scan looks up the AppleTalk devices, zone by zone.");
 	else if (view == kViewListen) CCat(s, "Ready - Scan listens to the network; nothing is sent.");
 	else if (view == kViewMap) CCat(s, "Ready - Scan listens and draws who sends to whom.");
@@ -1094,7 +1096,8 @@ void CMain::ShowStatus()
 	else if (view == kViewFrames) CCat(s, "Ready - Scan captures what reaches this Mac; nothing is sent.");
 	else if (view == kViewTools) CCat(s, "Ready.");
 	else if (n > 0) CCat(s, "Ready.");
-	else CCat(s, "Ready - press Scan to sweep the local network.");
+	else CCat(s, NC_Stack() == 2 ? "Ready (MacTCP) - press Scan to sweep the local network."
+	                             : "Ready - press Scan to sweep the local network.");
 
 	if (view == kViewFrames && NC_FilterOn()) { CCat(s, "  filter: "); CCatNum(s, NC_FilterUpdate()); CCat(s, " shown"); }
 	c[0] = '\0';

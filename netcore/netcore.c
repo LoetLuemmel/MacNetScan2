@@ -10,10 +10,46 @@
 #include <Errors.h>						/* memFullErr */
 #include <OSUtils.h>						/* GetDateTime, ReadLocation: the capture's start for pcap */
 #include <Files.h>						/* PBHGetVInfo, PBHGetVolParms: the mounted AppleShare volumes */
+#include <Folders.h>						/* FindFolder: the "MacNetScan MacTCP" switch file */
 #include <OpenTransport.h>
 #include <OpenTptInternet.h>
 #include <OpenTptAppleTalk.h>
 #include <OpenTptLinks.h>
+#include "mtcp.h"
+
+/* ---- MacNetScan 3: which network stack is speaking ------------------------------------------------------------
+   Open Transport when it is installed, MacTCP when it is not (a PowerBook Duo on System 7.5, 2026-11-21). With
+   MacTCP the sweep, the own address and the NetBIOS/mDNS names work (mtcp.c); AppleTalk browsing, the tools and
+   Listen are Open Transport's and say so. NO Open Transport function may be reached without Open Transport: on
+   the Duo MacNetScan 2 bombed with error 11 the moment its AppleTalk tab opened. That includes OT's small helper
+   OTMemzero, called in places that have nothing to do with the network - hence the macro below. */
+enum { NC_STACK_NONE = 0, NC_STACK_OT = 1, NC_STACK_MT = 2 };
+static short gStack = NC_STACK_NONE;
+short NC_Stack(void);								/* the project requires prototypes; netcore.h is not included here */
+short NC_Stack(void) { return gStack; }
+
+static void NC_Zero(void *p, long n)
+{
+	char *c = (char *) p;
+	while (n-- > 0) *c++ = 0;
+}
+#define OTMemzero(p, n)	NC_Zero((void *) (p), (long) (n))
+
+/* MacTCP keeps a small ARP table (20 entries in MacTCP.h) and is not Open Transport: a sweep that opens 24
+   connections at once to addresses that mostly do not exist asks a lot of it. On MacTCP at most this many. */
+#define MT_CONCURRENCY	8
+
+/* A file "MacNetScan MacTCP" in the Preferences folder makes MacNetScan take the MacTCP path even where Open
+   Transport is installed - OT carries a MacTCP compatibility driver (.IPP), so the MacTCP code can be tested on a
+   Mac that has OT. For testing; nobody else needs it. */
+static Boolean ForceMacTCP(void)
+{
+	short vRef;
+	long dirID;
+	FSSpec spec;
+	if (FindFolder(kOnSystemDisk, kPreferencesFolderType, kDontCreateFolder, &vRef, &dirID) != noErr) return false;
+	return (Boolean) (FSMakeFSSpec(vRef, dirID, "\pMacNetScan MacTCP", &spec) == noErr);
+}
 #include "netcore.h"
 
 #define CR				"\015"			/* report line end: CR whatever '\n' means to the compiler */
@@ -94,6 +130,7 @@ void NC_RttToStr(long us, char *s)
 static long StampUs(OTTimeStamp *t0, OTTimeStamp *t1)
 {
 	OTTimeStamp d;
+	if (gStack == NC_STACK_MT) return (long) (t1->lo - t0->lo);	/* MT_Micros() stamps: microseconds already */
 	OTSubtractTimeStamps(&d, t0, t1);
 	return (long) OTTimeStampInMicroseconds(&d);
 }
@@ -258,6 +295,14 @@ static Boolean StartProbe(Slot *s, short host, short portIdx)
 	TCall		call;
 	TBind		bindReq;
 
+	if (gStack == NC_STACK_MT) {
+		if (!MT_ProbeStart((short) (s - gSlots), gBase | (InetHost) host, gPorts[portIdx])) return false;
+		s->ep = NULL; s->ev = 0;
+		s->t0.hi = 0; s->t0.lo = MT_Micros();
+		s->host = host; s->portIdx = portIdx; s->start = TickCount(); s->busy = true;
+		return true;
+	}
+	if (gStack != NC_STACK_OT) return false;
 	s->ep = OTOpenEndpoint(OTCreateConfiguration(kTCPName), 0, NULL, &err);
 	if (err != noErr || s->ep == NULL) { s->ep = NULL; return false; }
 	OTMemzero(&local, sizeof(local));
@@ -282,9 +327,29 @@ static Boolean StartProbe(Slot *s, short host, short portIdx)
 	return true;
 }
 
+/* MacTCP has no notifier: its open is polled, and the answer stamped here */
+static void MTPollSlot(Slot *s)
+{
+	short r = MT_ProbeResult((short) (s - gSlots));
+	if (r > 0 || s->ev != 0) return;
+	s->t1.hi = 0; s->t1.lo = MT_Micros();
+	s->ev = (r == 0) ? T_CONNECT : T_DISCONNECT;
+}
+
 static void FinishSlot(Slot *s, short verdict)
 {
 	long el = (verdict == PR_TIMEOUT) ? -1 : StampUs(&s->t0, &s->t1);
+	if (gStack == NC_STACK_MT) {
+		if (verdict != PR_TIMEOUT) {
+			gRec[s->host].up = true;
+			if (verdict == PR_OPEN) gRec[s->host].openMask |= (1UL << s->portIdx);
+			if (gRec[s->host].rtt < 0) gRec[s->host].rtt = el;
+		}
+		MT_ProbeEnd((short) (s - gSlots));
+		s->busy = false; s->ep = NULL;
+		if (verdict != PR_TIMEOUT) { gActivity++; gChange++; }
+		return;
+	}
 	if (verdict == PR_OPEN) {
 		gRec[s->host].up = true;
 		gRec[s->host].openMask |= (1UL << s->portIdx);
@@ -350,6 +415,8 @@ static Boolean OpenUdp(void)
 	OSStatus err;
 	InetAddress local;
 	TBind bindReq;
+	if (gStack == NC_STACK_MT) return MT_UdpOpen();
+	if (gStack != NC_STACK_OT) return false;
 	if (gUdp) return true;
 	gUdp = OTOpenEndpoint(OTCreateConfiguration(kUDPName), 0, NULL, &err);
 	if (err != noErr || gUdp == NULL) { gUdp = NULL; return false; }
@@ -364,6 +431,7 @@ static Boolean OpenUdp(void)
 static Boolean OpenSvc(void)
 {
 	OSStatus err;
+	if (gStack != NC_STACK_OT) return false;			/* reverse DNS: Open Transport only (for now) */
 	if (gSvc) return true;
 	gSvc = OTOpenInternetServices(kDefaultInternetServicesPath, 0, &err);
 	if (err != noErr || gSvc == NULL) { gSvc = NULL; return false; }
@@ -382,6 +450,10 @@ static void DrainUdp(void)
 	OTFlags flags;
 	OTResult res;
 	short guard = 0;
+	if (gStack == NC_STACK_MT) {
+		while (MT_UdpPoll(junk, sizeof(junk), NULL) > 0 && ++guard < 32) {}
+		return;
+	}
 	if (!gUdp) return;
 	do {
 		OTMemzero(&rcv, sizeof(rcv));
@@ -398,6 +470,7 @@ static Boolean UdpSend(InetHost dst, InetPort port, const UInt8 *q, long qlen)
 	TUnitData snd;
 	if (!OpenUdp()) return false;
 	DrainUdp();
+	if (gStack == NC_STACK_MT) return MT_UdpSend(dst, port, q, qlen);
 	OTMemzero(&to, sizeof(to));
 	OTInitInetAddress(&to, port, dst);
 	OTMemzero(&snd, sizeof(snd));
@@ -413,6 +486,12 @@ static long UdpPoll(UInt8 *reply, long max, InetHost *from)
 	TUnitData rcv;
 	OTFlags flags;
 	OTResult res;
+	if (gStack == NC_STACK_MT) {
+		unsigned long fr = 0;
+		long n = MT_UdpPoll(reply, max, &fr);
+		if (n > 0 && from) *from = fr;
+		return n;
+	}
 	if (!gUdp) return 0;
 	OTMemzero(&rcv, sizeof(rcv)); OTMemzero(&f, sizeof(f));
 	rcv.addr.buf = (UInt8 *) &f; rcv.addr.maxlen = sizeof(f);
@@ -628,11 +707,20 @@ OSStatus NC_Init(void)
 	if (!gHosts) gHosts = (NCHost *) NewPtrClear((long) NC_MAXHOSTS * sizeof(NCHost));
 	if (!gOld) gOld = (NCHost *) NewPtrClear((long) NC_MAXHOSTS * sizeof(NCHost));
 	if (!gHosts || !gOld) return memFullErr;
-	err = InitOpenTransport();
-	if (err != noErr) return err;
 	for (i = 0; i < NC_MAXSLOTS; i++) { gSlots[i].busy = false; gSlots[i].ep = NULL; }
-	err = OTInetGetInterfaceInfo(&info, kDefaultInetInterface);
-	if (err == noErr) { gLocalIP = info.fAddress; gNetmask = info.fNetmask; }
+	err = ForceMacTCP() ? (OSStatus) -1 : InitOpenTransport();
+	if (err == noErr) {
+		gStack = NC_STACK_OT;
+		err = OTInetGetInterfaceInfo(&info, kDefaultInetInterface);
+		if (err == noErr) { gLocalIP = info.fAddress; gNetmask = info.fNetmask; }
+	} else {											/* no Open Transport: MacTCP, if it is there */
+		unsigned long ip = 0, mask = 0;
+		OSStatus mterr = MT_Init(&ip, &mask);
+		if (mterr != noErr) return err;					/* neither: report Open Transport's error, as before */
+		gStack = NC_STACK_MT;
+		gLocalIP = ip; gNetmask = mask;
+		err = noErr;
+	}
 	gBase = gLocalIP & 0xFFFFFF00UL;
 	return err;
 }
@@ -665,7 +753,7 @@ short NC_SweepIdle(void)
 	long t0 = TickCount();
 
 	if (gPhase == NC_SWEEP_PROBING) {
-		for (i = 0; i < gNSlots; i++)
+		for (i = 0; i < (gStack == NC_STACK_MT && gNSlots > MT_CONCURRENCY ? MT_CONCURRENCY : gNSlots); i++)
 			if (!gSlots[i].busy && gWorkNext < gWorkTotal && !gStop) {
 				short host = gFirst + (short) (gWorkNext / gNPorts);
 				short pidx = (short) (gWorkNext % gNPorts);
@@ -675,6 +763,7 @@ short NC_SweepIdle(void)
 		for (i = 0; i < NC_MAXSLOTS; i++)
 			if (gSlots[i].busy) {
 				anyBusy = true;
+				if (gStack == NC_STACK_MT) MTPollSlot(&gSlots[i]);
 				if (gSlots[i].ev == T_CONNECT) FinishSlot(&gSlots[i], PR_OPEN);
 				else if (gSlots[i].ev == T_DISCONNECT) FinishSlot(&gSlots[i], PR_REFUSED);
 				else if (TickCount() - gSlots[i].start > gProbeTicks) FinishSlot(&gSlots[i], PR_TIMEOUT);
@@ -755,6 +844,7 @@ static MapperRef gMapper = NULL;
 static Boolean OpenAT(void)
 {
 	OSStatus err;
+	if (gStack != NC_STACK_OT) return false;			/* AppleTalk browsing: Open Transport's (the Duo's error 11) */
 	if (gAT) return true;
 	gAT = OTOpenAppleTalkServices(kDefaultAppleTalkServicesPath, 0, &err);
 	if (err != noErr || gAT == NULL) { gAT = NULL; return false; }
@@ -909,6 +999,7 @@ static EndpointRef OpenAtEp(const char *config)
 	EndpointRef ep;
 	OSStatus err;
 	TBind req;
+	if (gStack != NC_STACK_OT) return NULL;
 	ep = OTOpenEndpoint(OTCreateConfiguration(config), 0, NULL, &err);
 	if (err != noErr || ep == NULL) return NULL;
 	OTMemzero(&req, sizeof(req));								/* any free socket */
@@ -1089,6 +1180,7 @@ static void ProbeStep(void)
 void NC_NbpStart(void)
 {
 	OSStatus err;
+	if (gStack != NC_STACK_OT) { gNbpRunning = false; return; }
 	ProbeEnd();
 	if (!gEnt) gEnt = (NCEntity *) NewPtrClear((long) NC_MAXHOSTS * sizeof(NCEntity));
 	gNEnt = 0;
@@ -1245,6 +1337,7 @@ static pascal void RawNotifier(void *ctx, OTEventCode code, OTResult r, void *ck
 static Boolean OpenTSvc(void)
 {
 	OSStatus err;
+	if (gStack != NC_STACK_OT) return false;
 	if (gTSvc) return true;
 	gTSvc = OTOpenInternetServices(kDefaultInternetServicesPath, 0, &err);
 	if (err != noErr || gTSvc == NULL) { gTSvc = NULL; return false; }
@@ -1281,6 +1374,11 @@ static void ToolBegin(short tool, const char *host)
 	gToolMsg[0] = 0;
 	gNLines = 0; gToolSeq = 0; gStep = 0; gToolStop = false;
 	gToolIP = 0;										/* not the last target's: the status line shows it */
+	if (gStack != NC_STACK_OT) {						/* ping, DNS and traceroute are Open Transport's */
+		gToolState = NC_TOOL_FAILED;
+		StrCopy(gToolMsg, "The tools need Open Transport - this Mac runs MacTCP.", 256);
+		return;
+	}
 	if (ParseDotted(host, &gToolIP)) { gToolState = (tool == TOOL_DNS) ? NC_TOOL_RESOLVING : NC_TOOL_RUNNING; }
 	else gToolState = NC_TOOL_RESOLVING;
 	if (gToolState == NC_TOOL_RESOLVING) {
@@ -2092,6 +2190,7 @@ long NC_ListenStart(void)
 	TBind req, ret;
 	OSStatus err, last = noErr;
 	short k, i, opened = 0;
+	if (gStack != NC_STACK_OT) return kOTNotFoundErr;	/* raw frames: Open Transport only */
 	if (gListening) return noErr;
 	if (!gStations) gStations = (NCStation *) NewPtrClear((long) NC_MAXSTATIONS * sizeof(NCStation));
 	if (!gEvents) gEvents = (char (*)[NC_EVENTLEN]) NewPtrClear((long) NC_MAXEVENTS * NC_EVENTLEN);
@@ -2309,6 +2408,7 @@ void NC_Shutdown(void)
 	ProbeEnd();
 	for (i = 0; i < NC_MAXSLOTS; i++)
 		if (gSlots[i].busy && gSlots[i].ep) { OTRemoveNotifier(gSlots[i].ep); OTCloseProvider(gSlots[i].ep); gSlots[i].busy = false; }
+		else if (gSlots[i].busy && gStack == NC_STACK_MT) { MT_ProbeEnd(i); gSlots[i].busy = false; }
 	ClosePing();
 	NC_ListenStop();
 	if (gStations) { DisposePtr((Ptr) gStations); gStations = NULL; gNStations = 0; }
@@ -2325,7 +2425,9 @@ void NC_Shutdown(void)
 	if (gEnt) { DisposePtr((Ptr) gEnt); gEnt = NULL; }
 	if (gHosts) { DisposePtr((Ptr) gHosts); gHosts = NULL; }
 	if (gOld) { DisposePtr((Ptr) gOld); gOld = NULL; }
-	CloseOpenTransport();
+	if (gStack == NC_STACK_OT) CloseOpenTransport();
+	else if (gStack == NC_STACK_MT) MT_Shutdown();
+	gStack = NC_STACK_NONE;
 	gNHosts = 0;
 	gPhase = NC_SWEEP_IDLE;
 }

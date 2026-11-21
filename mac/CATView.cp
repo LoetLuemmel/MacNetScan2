@@ -229,7 +229,8 @@ void CATPane::Draw(Rect *area)
 		infoTick = TickCount();
 		info[0] = '\0';
 		NC_VolumeRead();										/* the mounted volumes, as seldom */
-		if (!NC_ATAvailable()) CCat(info, "AppleTalk is not active on this Mac.");
+		if (NC_Stack() == 2) CCat(info, "AppleTalk browsing needs Open Transport - this Mac runs MacTCP.");
+		else if (!NC_ATAvailable()) CCat(info, "AppleTalk is not active on this Mac.");
 		else if (NC_ATInfo(&ai) == 0) {
 			DemoAdd(ai.zone, kDemoZone);					/* the demo mode's registry knows this zone too */
 			CCat(info, "This Mac  "); CCat(info, ai.address);
@@ -537,3 +538,9 @@ void CATPane::Draw(Rect *area)
 	RGBForeColor(&kBlackC);
 	SetContentHeight((short) (y - top + 8));
 }
+
+/* MacNetScan 3: the MacTCP path of the network engine. Included here because this file has a segment of its own
+   with room (Segment 37: 12.3 K of 32 K, 2026-11-21) - netcore.c's segment and the Application segment (CMain.cp,
+   32.3 K) are both at the 68K limit. The same trick netcore.c uses for otstubs.c, and it needs no new file in the
+   Symantec project. mtcp.h gives its functions C linkage. */
+#include "mtcp.c"
