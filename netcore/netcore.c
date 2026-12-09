@@ -37,7 +37,7 @@ static void NC_Zero(void *p, long n)
 
 /* MacTCP keeps a small ARP table (20 entries in MacTCP.h) and is not Open Transport: a sweep that opens 24
    connections at once to addresses that mostly do not exist asks a lot of it. On MacTCP at most this many. */
-#define MT_CONCURRENCY	8
+#define MT_CONCURRENCY	4			/* real MacTCP hung inside TCPActiveOpen after ~200-325 cycles at 8 (2026-11-22) */
 
 /* A file "MacNetScan MacTCP" in the Preferences folder makes MacNetScan take the MacTCP path even where Open
    Transport is installed - OT carries a MacTCP compatibility driver (.IPP), so the MacTCP code can be tested on a
@@ -258,7 +258,7 @@ InetHost NC_Base(void) { return gBase; }
 
 enum { PR_TIMEOUT = 0, PR_OPEN = 1, PR_REFUSED = 2 };
 
-typedef struct { Boolean up; UInt32 openMask; long rtt; } HostRec;
+typedef struct { Boolean up; Boolean dead; UInt32 openMask; long rtt; } HostRec;
 
 typedef struct {
 	EndpointRef				ep;
@@ -332,6 +332,7 @@ static void MTPollSlot(Slot *s)
 {
 	short r = MT_ProbeResult((short) (s - gSlots));
 	if (r > 0 || s->ev != 0) return;
+	if (r == -2) { s->start = TickCount() - 9999; return; }	/* no answer: the timeout below takes it */
 	s->t1.hi = 0; s->t1.lo = MT_Micros();
 	s->ev = (r == 0) ? T_CONNECT : T_DISCONNECT;
 }
@@ -345,6 +346,7 @@ static void FinishSlot(Slot *s, short verdict)
 			if (verdict == PR_OPEN) gRec[s->host].openMask |= (1UL << s->portIdx);
 			if (gRec[s->host].rtt < 0) gRec[s->host].rtt = el;
 		}
+		if (verdict == PR_TIMEOUT && !gRec[s->host].up) gRec[s->host].dead = true;
 		MT_ProbeEnd((short) (s - gSlots));
 		s->busy = false; s->ep = NULL;
 		if (verdict != PR_TIMEOUT) { gActivity++; gChange++; }
@@ -732,7 +734,7 @@ void NC_SweepStart(void)
 	NC_SweepStop();
 	while (gPhase == NC_SWEEP_PROBING) NC_SweepIdle();		/* let the old probes finish */
 	if (gNPorts == 0) NC_SetDefaultPorts();
-	for (i = 0; i < 256; i++) { gRec[i].up = false; gRec[i].openMask = 0; gRec[i].rtt = -1; }
+	for (i = 0; i < 256; i++) { gRec[i].up = gRec[i].dead = false; gRec[i].openMask = 0; gRec[i].rtt = -1; }
 	gNHosts = 0;
 	span = gLast - gFirst + 1;
 	if (span < 0) span = 0;
@@ -755,9 +757,26 @@ short NC_SweepIdle(void)
 	if (gPhase == NC_SWEEP_PROBING) {
 		for (i = 0; i < (gStack == NC_STACK_MT && gNSlots > MT_CONCURRENCY ? MT_CONCURRENCY : gNSlots); i++)
 			if (!gSlots[i].busy && gWorkNext < gWorkTotal && !gStop) {
-				short host = gFirst + (short) (gWorkNext / gNPorts);
-				short pidx = (short) (gWorkNext % gNPorts);
-				gWorkNext++;
+				short host, pidx;
+				if (gStack == NC_STACK_MT) {
+					/* never port 22 on MacTCP: OpenSSH marks its SYN-ACK with a TOS/DSCP byte, real MacTCP never
+					   completes such an open, ignores its own timeout for it and is damaged from then on - the
+					   router's sshd hung the Duo every time, a test server with IP_TOS 0x48 reproduced it, the same
+					   server without TOS did not (2026-11-22). */
+					/* port by port, not host by host: an address nobody answered on the first port is not tried on
+					   the others - on MacTCP each of those attempts costs 2 s of a slot (mtcp.c) */
+					if (!MT_ProbeFree(i)) continue;
+					do {
+						host = gFirst + (short) (gWorkNext % (gLast - gFirst + 1));
+						pidx = (short) (gWorkNext / (gLast - gFirst + 1));
+						gWorkNext++;
+					} while (((pidx > 0 && gRec[host].dead) || gPorts[pidx] == 22) && gWorkNext < gWorkTotal);
+					if ((pidx > 0 && gRec[host].dead) || gPorts[pidx] == 22) continue;
+				} else {
+					host = gFirst + (short) (gWorkNext / gNPorts);
+					pidx = (short) (gWorkNext % gNPorts);
+					gWorkNext++;
+				}
 				StartProbe(&gSlots[i], host, pidx);
 			}
 		for (i = 0; i < NC_MAXSLOTS; i++)
@@ -766,7 +785,8 @@ short NC_SweepIdle(void)
 				if (gStack == NC_STACK_MT) MTPollSlot(&gSlots[i]);
 				if (gSlots[i].ev == T_CONNECT) FinishSlot(&gSlots[i], PR_OPEN);
 				else if (gSlots[i].ev == T_DISCONNECT) FinishSlot(&gSlots[i], PR_REFUSED);
-				else if (TickCount() - gSlots[i].start > gProbeTicks) FinishSlot(&gSlots[i], PR_TIMEOUT);
+				else if (TickCount() - gSlots[i].start > (gStack == NC_STACK_MT ? 150 : gProbeTicks))
+					FinishSlot(&gSlots[i], PR_TIMEOUT);
 			}
 		BuildHosts();
 		if ((gWorkNext >= gWorkTotal || gStop) && !anyBusy) {

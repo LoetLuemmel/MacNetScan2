@@ -22,13 +22,18 @@ extern "C" {
 short	MT_Init(unsigned long *localIP, unsigned long *netmask);
 void	MT_Shutdown(void);
 
-/* TCP connection attempt on probe slot k (0 .. MT_SLOTS-1). Start: false if it could not even be issued.
-   Result: 1 still pending, 0 connected (port open), -1 failed (refused - the host is up - or unreachable).
-   End: abort and make the slot reusable. */
+/* TCP connection attempt on probe slot k (0 .. MT_SLOTS-1). Start: false if it could not even be issued, or the
+   slot's last attempt is still running. Result: 1 still pending, 0 connected (port open), -1 refused (the host is
+   up), -2 no answer. Free: the slot can start again. End: close an established connection; a pending attempt is
+   never aborted - MacTCP ends it on its own timer (2 s). */
 #define MT_SLOTS	24
 Boolean	MT_ProbeStart(short k, unsigned long ip, unsigned short port);
 short	MT_ProbeResult(short k);
 void	MT_ProbeEnd(short k);
+Boolean	MT_ProbeFree(short k);
+
+/* A dated line in the event log ("MacNetScan MT Log" in Preferences), flushed to disk at once. */
+void	MT_LogNote(const char *tag, long a, long b);
 
 /* One UDP stream for every name query. Poll: one datagram's length (0 if none yet), its sender in *from. */
 Boolean	MT_UdpOpen(void);
