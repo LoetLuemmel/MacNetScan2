@@ -43,6 +43,19 @@ TCL_DEFINE_CLASS_M1(CApp, x_CApp);
 void	CApp::ICApp()
 
 {
+		// The project builds the debugging TCL with "break on failure"
+		// on: every Fail() then calls Debugger(). Without MacsBug that is
+		// SysError 12, and the system ends the program - silently, with no
+		// alert (measured in cxmon 2026-12-09: Fail -> _Debugger ->
+		// _SysError D0=12). Any failing Apple Event ("name of window 9")
+		// killed the program. Failures must reach TCL's handlers instead,
+		// which answer the event with an error code.
+
+	TCL_BREAK_ON_FAILURE(FALSE);
+	TCL_BREAK_ON_CATCH(FALSE);
+	TCL_BREAK_ON_ASSERT(FALSE);
+	TCL_ASK_ON_FAIL(FALSE);
+
 		// The values below are:
 		//
 		//	 extraMasters		- The number of additional master pointer blocks
